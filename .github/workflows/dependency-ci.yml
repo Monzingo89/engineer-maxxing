@@ -1,0 +1,24 @@
+name: Dependency CI
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+jobs:
+  dependency-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: npm ci
+      - name: Real tests, build, lint and package dry run (no publishing)
+        run: sudo unshare --net -- env -i PATH="$PATH" HOME="$RUNNER_TEMP" npm run verify:publish
+      - name: Auto-merge policy tests
+        run: python3 -m unittest discover -s .github/scripts -p 'test_dependabot_gate.py'
