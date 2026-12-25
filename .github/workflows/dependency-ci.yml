@@ -19,6 +19,6 @@ jobs:
           package-manager-cache: false
       - run: npm ci
       - name: Real tests, build, lint and package dry run (no publishing)
-        run: sudo unshare --net -- env -i PATH="$PATH" HOME="$RUNNER_TEMP" npm run verify:publish
+        run: sudo unshare --net --setuid="$(id -u)" --setgid="$(id -g)" -- env -i PATH="$PATH" HOME="$RUNNER_TEMP" npm run verify:publish
       - name: Auto-merge policy tests
         run: python3 -m unittest discover -s .github/scripts -p 'test_dependabot_gate.py'
