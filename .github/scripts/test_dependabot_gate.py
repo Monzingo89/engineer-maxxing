@@ -1,6 +1,12 @@
 import copy
+import io
+import json
+import tempfile
 import unittest
-from dependabot_gate import validate, ManualReview
+from contextlib import redirect_stdout
+from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from dependabot_gate import validate, ManualReview, github_api, api_stage, main
 
 HEAD = "1" * 40
 BASE = "2" * 40
@@ -72,6 +78,7 @@ class PolicyTests(unittest.TestCase):
         self.denied(lambda d,e:d["/branches/main"]["commit"].update(sha=HEAD))
         self.denied(lambda d,e:d["/branches/main/protection"]["required_status_checks"].update(strict=False))
         self.denied(lambda d,e:d["/branches/main/protection"]["required_status_checks"]["checks"][0].update(app_id=1))
+        self.denied(lambda d,e:d["/branches/main/protection"]["enforce_admins"].update(enabled=False))
     def test_unverified_and_major_group(self):
         key="/pulls/42/commits?per_page=100"
         self.denied(lambda d,e:d[key][0]["commit"]["verification"].update(verified=False))
@@ -95,6 +102,58 @@ class PolicyTests(unittest.TestCase):
             return data[key]
         with self.assertRaises(ManualReview):
             validate(api,REPO,event)
+
+
+class ApiDiagnosticTests(unittest.TestCase):
+    def test_http_error_safe_status_and_stage(self):
+        for status in (403, 404):
+            error = HTTPError("https://example.invalid/secret-path", status, "secret reason", {}, io.BytesIO(b"secret body"))
+            output = io.StringIO()
+            with patch("urllib.request.urlopen", side_effect=error), redirect_stdout(output):
+                with self.assertRaises(HTTPError):
+                    github_api(REPO, "secret token", "/branches/main/protection")
+            self.assertEqual(output.getvalue(), f"GitHub API failure: base-protection; HTTP {status}\n")
+
+    def test_invalid_json_and_connection_failure_never_echo(self):
+        output = io.StringIO()
+        with patch("urllib.request.urlopen", side_effect=URLError("secret upstream payload")), redirect_stdout(output):
+            with self.assertRaises(URLError):
+                github_api(REPO, "secret token", "/pulls/42")
+        self.assertEqual(output.getvalue(), "GitHub API failure: pull-request; unavailable or malformed\n")
+        output = io.StringIO()
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(b"not JSON: secret document")), redirect_stdout(output):
+            with self.assertRaises(json.JSONDecodeError):
+                github_api(REPO, "secret token", "/pulls/42")
+        self.assertEqual(output.getvalue(), "GitHub API failure: pull-request; unavailable or malformed\n")
+
+    def test_protection_403_precedes_approval_or_merge(self):
+        data, event = fixtures()
+        requests = []
+        prefix = "https://api.github.com/repos/" + REPO
+        def fake_urlopen(request, timeout):
+            path = request.full_url.removeprefix(prefix)
+            requests.append((request.get_method(), path))
+            if path == "/branches/main/protection":
+                raise HTTPError(request.full_url, 403, "secret message", {}, io.BytesIO(b"secret body"))
+            return io.BytesIO(json.dumps(data[path]).encode())
+        with tempfile.NamedTemporaryFile(mode="w") as event_file:
+            json.dump(event, event_file)
+            event_file.flush()
+            output = io.StringIO()
+            env = {"GITHUB_REPOSITORY": REPO, "GH_TOKEN": "secret token", "GITHUB_EVENT_PATH": event_file.name}
+            with patch.dict("os.environ", env), patch("urllib.request.urlopen", side_effect=fake_urlopen), redirect_stdout(output):
+                with self.assertRaises(HTTPError):
+                    main()
+        self.assertEqual(requests[-1], ("GET", "/branches/main/protection"))
+        self.assertTrue(all(method == "GET" for method, _ in requests))
+        self.assertEqual(output.getvalue(), "GitHub API failure: base-protection; HTTP 403\n")
+
+    def test_success_response_and_unknown_stage(self):
+        with patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"ok":true}')):
+            self.assertEqual(github_api(REPO, "token", "/pulls/42"), {"ok": True})
+        self.assertEqual(api_stage("/some/untrusted-string", "GET"), "unknown")
+        self.assertEqual(api_stage("/pulls/42/reviews", "POST"), "review")
+        self.assertEqual(api_stage("/actions/runs/100/attempts/1/jobs?per_page=100", "GET"), "jobs")
 
 
 if __name__=="__main__":

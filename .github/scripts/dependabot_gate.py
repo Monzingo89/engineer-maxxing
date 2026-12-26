@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import urllib.error
 import urllib.request
 
 BOT = "dependabot[bot]"
@@ -190,17 +191,58 @@ def validate(api, repo, event):
     return number, head
 
 
-def main():
-    require(os.environ.get("GITHUB_REPOSITORY") == "Monzingo89/engineer-maxxing", "unexpected repository")
-    repo = os.environ["GITHUB_REPOSITORY"]
-    token = os.environ["GH_TOKEN"]
-    def api(path, method="GET", data=None):
+def api_stage(path, method):
+    """Fixed safe names only. Never render URL paths, request or response data."""
+    exact = {
+        ("GET", ""): "repository",
+        ("GET", "/actions/workflows/dependency-ci.yml"): "workflow",
+        ("GET", "/branches/main"): "base",
+        ("GET", "/branches/main/protection"): "base-protection",
+    }
+    if (method, path) in exact:
+        return exact[method, path]
+    patterns = (
+        ("GET", r"/actions/runs/[0-9]+", "run"),
+        ("GET", r"/actions/runs/[0-9]+/attempts/[0-9]+/jobs\?per_page=100", "jobs"),
+        ("GET", r"/pulls/[0-9]+", "pull-request"),
+        ("GET", r"/pulls/[0-9]+/commits\?per_page=100", "commits"),
+        ("GET", r"/pulls/[0-9]+/files\?per_page=100", "files"),
+        ("GET", r"/git/commits/[0-9a-f]{40}", "merge-snapshot"),
+        ("POST", r"/pulls/[0-9]+/reviews", "review"),
+        ("PUT", r"/pulls/[0-9]+/merge", "merge"),
+    )
+    for verb, pattern, stage in patterns:
+        if method == verb and re.fullmatch(pattern, path):
+            return stage
+    return "unknown"
+
+
+def github_api(repo, token, path, method="GET", data=None):
+    stage = api_stage(path, method)
+    try:
         request = urllib.request.Request("https://api.github.com/repos/" + repo + path,
             data=None if data is None else json.dumps(data).encode(), method=method,
             headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "engineer-maxxing-dependabot-ci-gate"})
         with urllib.request.urlopen(request, timeout=25) as response:
             return json.load(response)
+    except urllib.error.HTTPError as error:
+        # Do not print URL, headers, API payload, token or untrusted error text.
+        status = error.code if type(error.code) is int and 100 <= error.code <= 599 else "unknown"
+        print(f"GitHub API failure: {stage}; HTTP {status}")
+        error.close()
+        raise
+    except Exception:
+        print(f"GitHub API failure: {stage}; unavailable or malformed")
+        raise
+
+
+def main():
+    require(os.environ.get("GITHUB_REPOSITORY") == "Monzingo89/engineer-maxxing", "unexpected repository")
+    repo = os.environ["GITHUB_REPOSITORY"]
+    token = os.environ["GH_TOKEN"]
+    def api(path, method="GET", data=None):
+        return github_api(repo, token, path, method, data)
     with open(os.environ["GITHUB_EVENT_PATH"]) as stream:
         event = json.load(stream)
     number, head = validate(api, repo, event)
